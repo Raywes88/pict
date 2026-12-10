@@ -397,7 +397,7 @@ copies every tick instead of waiting for damage, the worst case.
 | Full monitor, 30 fps, copy every tick | 2560×1440: 0.33% dropped | 1920×1080: 0% |
 | Full monitor, 60 fps | 0.67% dropped | 0% |
 | Where the drops are | all in the ~100 ms while NVENC opens on the first frame | none |
-| pict CPU, full monitor 30 fps | 6.3% of a core (9.6% before trimming the copy path) | not measured busy (§11.5); idle 0.5% |
+| pict CPU, full monitor 30 fps | 6.3% of a core (9.6% before trimming the copy path) | 13.7% at 30 fps, 16.2% at 60 (ffmpeg 45% and 64%); idle 0.5% |
 
 - **`copy_with_damage` does block on an idle screen:** 6 copies in 5 s on kotov. That's what
   makes an idle recording nearly free (§11.2, first point).
@@ -499,4 +499,3 @@ copies every tick instead of waiting for damage, the worst case.
 - **Pasting the file** into Discord, Firefox and Nautilus (the targets are offered, see
   §11.3).
 - **`block-out-from "screen-capture"`** for the pill in full-monitor recordings (§3.6).
-- **pict's CPU on xarl** while a busy full monitor records (only an idle one was measured).
