@@ -397,7 +397,7 @@ copies every tick instead of waiting for damage, the worst case.
 | Full monitor, 30 fps, copy every tick | 2560×1440: 0.33% dropped | 1920×1080: 0% |
 | Full monitor, 60 fps | 0.67% dropped | 0% |
 | Where the drops are | all in the ~100 ms while NVENC opens on the first frame | none |
-| pict CPU, full monitor 30 fps | 6.3% of a core (9.6% before trimming the copy path) | see §11.4 |
+| pict CPU, full monitor 30 fps | 6.3% of a core (9.6% before trimming the copy path) | not measured busy (§11.5); idle 0.5% |
 
 - **`copy_with_damage` does block on an idle screen:** 6 copies in 5 s on kotov. That's what
   makes an idle recording nearly free (§11.2, first point).
@@ -471,16 +471,32 @@ copies every tick instead of waiting for damage, the worst case.
 | pict killed (`kill -9`) | then `pict --record` again | ffmpeg finished the segment, and it was recovered and announced |
 | ffmpeg killed mid-recording | `kill -9` on the segment's ffmpeg | stops early and says so; an idle screen can lose its last ~2 s (one heartbeat plus a cluster) |
 | Encoder fallback | VA-API given a bad option, through a PATH shim | fell back to libx264 at once and kept recording |
+| Overlay latency (kotov, unlocked) | `--timings`, 3 runs | connect 0.2 ms + overlay 15–17 ms (target < 60 ms) |
+| Border and pill (kotov) | `grim` of the monitor mid-recording | dashed border just outside the region, pill centred below it |
+| Frame accuracy (kotov) | ffplay showing a colour-coded frame number at 30 fps on a 144 Hz monitor, full monitor recorded for 10 s | at 30 fps: 282 of 295 steps +1, 6 repeat/skip pairs, and the start's NVENC stall; at 60 fps: every frame but one kept |
+| A/V sync (kotov) | a reference file with a flash and a beep together every 2 s, played by VLC into a null sink, recorded as `--audio mic` | audio +5 ms after video on 5 of 6 flashes; the sixth flash's first frame was late (−61 ms) |
+| Clipboard targets (xarl) | `wl-paste --list-types` after a recording | `text/uri-list`, `x-special/gnome-copied-files` (`copy` + URI) and the path as text |
 | 10 minutes, full monitor (xarl, idle) | RSS every 10 s | a 599.966 s file for 600.0 s; pict flat at 27.5 MB and ffmpeg at 105–131 MB with no growth; 0 late frames; finished in 387 ms (43 MB). An idle 1080p screen still costs ~4.3 MB a minute, nearly all of it the keyframe every 2 s |
 
-### 11.4 Not verified yet
+### 11.4 Measurement notes
 
-Both machines were locked with their monitors off for most of the build. niri then paces
-frame callbacks at about one a second, which makes anything visual meaningless: the live
-overlay took ~1.1 s to appear, and a 1.0 snip's overlay took just as long.
+- **Repeat/skip pairs at equal rates are expected.** Sampling 30 fps content at 30 fps with
+  an independent clock gives a repeat and a skip whenever the two clocks' phases come within
+  the source's jitter. Here that was ±3.5 ms, because ffplay presents on a 144 Hz monitor.
+  Record at 60 fps to keep every frame of 30 fps content.
+- **NVENC's first frames are late.** Opening the encoder on the first frame still stalls
+  ffmpeg ~100 ms, so the first ~3 frames of an NVENC recording show the first frame held.
+- **ffplay is not an A/V reference on PipeWire.** It assumes its audio is heard two SDL
+  buffers (85 ms) after it is written, and shows video by that estimate. Recorded through
+  pict, ffplay's flash came 98 ms after its beep, a steady offset. VLC, which asks the server
+  for the real latency, gave +5 ms with the same recorder.
+- **Two machines locked for most of the build:** niri sends frame callbacks only about once
+  a second to a locked screen with its monitors off, so the overlay took ~1.1 s there (a 1.0
+  snip's overlay too). The latency above was measured unlocked.
 
-- **Bind to overlay latency** (target < 60 ms).
-- **Frame accuracy** (a counting test pattern) and **A/V sync** (a flash and a beep together).
-- **Pasting the file** into Discord, Firefox and Nautilus.
+### 11.5 Not verified yet
+
+- **Pasting the file** into Discord, Firefox and Nautilus (the targets are offered, see
+  §11.3).
 - **`block-out-from "screen-capture"`** for the pill in full-monitor recordings (§3.6).
-- **pict's CPU on xarl** during a busy full-monitor recording.
+- **pict's CPU on xarl** while a busy full monitor records (only an idle one was measured).

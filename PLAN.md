@@ -226,7 +226,8 @@ clipboard. Orphaned segments are recovered on the next start.
   (stream → writer → ffmpeg for one segment), `ffmpeg.zig` (argv, process, progress,
   finishing passes, encoder choice), `indicator.zig` (countdown, border, pill),
   `control.zig` (socket), `bench.zig` (`--record-bench`, the 5.0 spike).
-- **Not yet verified** (needed an unlocked, idle screen): overlay latency, frame accuracy, A/V
-  sync and pasting into apps. See RECORDING.md §11.4.
+- **Verified on 2026-12-10:** overlay latency 15–17 ms, A/V sync within 5 ms (against VLC),
+  frame accuracy, rotation and fractional scale, crash recovery, 10 min with flat memory.
+  **Not yet:** pasting the file into apps, and `block-out-from` (RECORDING.md §11.5).
 - **5d** (windows, spanning monitors, dmabuf, a trim window, `ext-image-copy-capture`) is not
   started.
