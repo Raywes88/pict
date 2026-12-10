@@ -23,6 +23,7 @@ const entries = [_]Entry{
     .{ .title = "Snip straight to the clipboard", .args = &.{"--copy-only"}, .combos = &.{ "Mod+Print", "Mod+Ctrl+Shift+S" } },
     .{ .title = "Copy text from the screen", .args = &.{"--ocr"}, .combos = &.{ "Mod+Shift+T", "Mod+Alt+T", "Mod+Ctrl+T" } },
     .{ .title = "Snip in 5 seconds", .args = &.{ "--delay", "5" }, .combos = &.{"Mod+Shift+Print"} },
+    .{ .title = "Record the screen (again to stop)", .args = &.{"--record"}, .combos = &.{ "Mod+Shift+R", "Mod+Alt+R" } },
 };
 
 pub const Existing = struct {
@@ -90,6 +91,13 @@ pub fn render(gpa: Allocator, config: ?[]const u8, config_path: ?[]const u8, exe
 fn lookup(existing: []const Existing, combo: []const u8) ?Existing {
     for (existing) |ex| if (std.mem.eql(u8, ex.combo, combo)) return ex;
     return null;
+}
+
+/// The combo (normalised, e.g. "Super+Alt+R") of a bind in niri config `text` that runs
+/// pict with exactly `args`, if there is one.
+pub fn boundCombo(arena: Allocator, text: []const u8, args: []const []const u8) ?[]const u8 {
+    const existing = parseBinds(arena, text) catch return null;
+    return if (findPictBind(existing, args)) |ex| ex.combo else null;
 }
 
 fn findPictBind(existing: []const Existing, args: []const []const u8) ?Existing {
@@ -268,6 +276,19 @@ fn skipString(text: []const u8, i: usize) usize {
 }
 
 const testing = std.testing;
+
+test "boundCombo finds the record bind" {
+    var a = std.heap.ArenaAllocator.init(testing.allocator);
+    defer a.deinit();
+    const cfg =
+        \\binds {
+        \\    MOD+ALT+R hotkey-overlay-title="Record" { spawn "pict" "--record"; }
+        \\    Mod+Shift+S { spawn "pict"; }
+        \\}
+    ;
+    try testing.expectEqualStrings("Super+Alt+R", boundCombo(a.allocator(), cfg, &.{"--record"}).?);
+    try testing.expect(boundCombo(a.allocator(), cfg, &.{"--ocr"}) == null);
+}
 
 test "normalize orders modifiers and maps Mod to Super" {
     var a = std.heap.ArenaAllocator.init(testing.allocator);

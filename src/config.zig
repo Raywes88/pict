@@ -8,7 +8,10 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
-const Mode = @import("cli.zig").Mode;
+const cli = @import("cli.zig");
+const Mode = cli.Mode;
+const RecFormat = cli.RecFormat;
+const ffmpeg = @import("record/ffmpeg.zig");
 const Format = @import("image/codec.zig").Format;
 const Tool = @import("editor/toolbar.zig").Tool;
 const Color = @import("editor/doc.zig").Color;
@@ -39,16 +42,39 @@ pub const Config = struct {
     // [ocr]
     ocr_language: [:0]const u8 = "eng",
     ocr_notify: bool = true,
+    // [record]
+    rec_dir: []const u8 = "~/Videos/Screencasts",
+    rec_filename: [:0]const u8 = "Recording_%Y-%m-%d_%H-%M-%S",
+    rec_format: RecFormat = .mp4,
+    rec_fps: u32 = 30,
+    /// Null: pick automatically.
+    rec_encoder: ?ffmpeg.Encoder = null,
+    rec_quality: u8 = 23,
+    rec_audio: ffmpeg.Audio = .{},
+    rec_countdown: u32 = 3,
+    rec_cursor: bool = true,
+    rec_show_border: bool = true,
+    rec_copy: bool = true,
 
     /// `dir` with a leading "~/" expanded. Owned by `gpa`.
     pub fn saveDir(cfg: Config, gpa: Allocator, home: ?[]const u8) ![]u8 {
-        if (std.mem.eql(u8, cfg.dir, "~") or std.mem.startsWith(u8, cfg.dir, "~/")) {
-            const h = home orelse return error.NoHome;
-            return std.fmt.allocPrint(gpa, "{s}{s}", .{ h, cfg.dir[1..] });
-        }
-        return gpa.dupe(u8, cfg.dir);
+        return expandHome(gpa, cfg.dir, home);
+    }
+
+    /// `[record] dir` with a leading "~/" expanded. Owned by `gpa`.
+    pub fn recordDir(cfg: Config, gpa: Allocator, home: ?[]const u8) ![]u8 {
+        return expandHome(gpa, cfg.rec_dir, home);
     }
 };
+
+/// `path` with a leading "~/" expanded. Owned by `gpa`.
+pub fn expandHome(gpa: Allocator, path: []const u8, home: ?[]const u8) ![]u8 {
+    if (std.mem.eql(u8, path, "~") or std.mem.startsWith(u8, path, "~/")) {
+        const h = home orelse return error.NoHome;
+        return std.fmt.allocPrint(gpa, "{s}{s}", .{ h, path[1..] });
+    }
+    return gpa.dupe(u8, path);
+}
 
 pub const default_palette = [8]Color{
     hex("#e53935"), hex("#fb8c00"), hex("#fdd835"), hex("#43a047"),
@@ -135,6 +161,30 @@ pub const default_text =
     \\language = "eng"
     \\# Show a desktop notification after `pict --ocr`.
     \\notify = true
+    \\
+    \\[record]
+    \\# Where recordings are saved. A leading "~/" is your home directory.
+    \\dir = "~/Videos/Screencasts"
+    \\# File name without the extension, in strftime(3) format.
+    \\filename = "Recording_%Y-%m-%d_%H-%M-%S"
+    \\# "mp4" (H.264), "webm" (VP9) or "gif". WebM and GIF are converted after you stop.
+    \\format = "mp4"
+    \\# Frames per second, 1-60.
+    \\fps = 30
+    \\# H.264 encoder: "auto", "nvenc", "vaapi" or "x264".
+    \\encoder = "auto"
+    \\# Lower is better and bigger: CQ for nvenc, QP for vaapi, CRF for x264 (0-51).
+    \\quality = 23
+    \\# Sound to record: "none", "system", "mic" or "both".
+    \\audio = "none"
+    \\# Seconds of countdown before recording starts, 0 to skip.
+    \\countdown = 3
+    \\# Include the mouse pointer.
+    \\cursor = true
+    \\# Draw a dashed border around the region while recording (never recorded).
+    \\show_border = true
+    \\# Copy the finished file to the clipboard, ready to paste into a chat or file manager.
+    \\copy = true
     \\
 ;
 
@@ -529,6 +579,38 @@ const Parser = struct {
                 return;
             }
             if (eq(k, "notify")) return p.setBool(&cfg.ocr_notify, line, k, v);
+        } else if (eq(t, "record")) {
+            if (eq(k, "dir")) return p.setStr(&cfg.rec_dir, line, k, v);
+            if (eq(k, "filename")) {
+                const s = p.str(line, k, v) orelse return;
+                if (s.len == 0 or std.mem.indexOfScalar(u8, s, '/') != null)
+                    return p.diag(line, "filename must be non-empty and contain no '/'");
+                cfg.rec_filename = p.arena.dupeSentinel(u8, s, 0) catch return;
+                return;
+            }
+            if (eq(k, "format")) return p.setEnum(RecFormat, &cfg.rec_format, line, k, v);
+            if (eq(k, "fps")) return p.setInt(u32, &cfg.rec_fps, 1, 60, line, k, v);
+            if (eq(k, "encoder")) {
+                const s = p.str(line, k, v) orelse return;
+                if (eq(s, "auto")) {
+                    cfg.rec_encoder = null;
+                    return;
+                }
+                cfg.rec_encoder = ffmpeg.Encoder.fromName(s) orelse
+                    return p.diagf(line, "encoder must be \"auto\", \"nvenc\", \"vaapi\" or \"x264\", not \"{s}\"", .{s});
+                return;
+            }
+            if (eq(k, "quality")) return p.setInt(u8, &cfg.rec_quality, 0, 51, line, k, v);
+            if (eq(k, "audio")) {
+                const s = p.str(line, k, v) orelse return;
+                cfg.rec_audio = ffmpeg.Audio.parse(s) orelse
+                    return p.diagf(line, "audio must be \"none\", \"system\", \"mic\" or \"both\", not \"{s}\"", .{s});
+                return;
+            }
+            if (eq(k, "countdown")) return p.setInt(u32, &cfg.rec_countdown, 0, 10, line, k, v);
+            if (eq(k, "cursor")) return p.setBool(&cfg.rec_cursor, line, k, v);
+            if (eq(k, "show_border")) return p.setBool(&cfg.rec_show_border, line, k, v);
+            if (eq(k, "copy")) return p.setBool(&cfg.rec_copy, line, k, v);
         } else {
             return p.diagf(line, "unknown table [{s}]", .{t});
         }
@@ -648,6 +730,28 @@ test "values, tables, comments and errors" {
     // bogus key, quality range, crop tool, unknown table
     try testing.expectEqual(@as(usize, 4), diags.items.len);
     try testing.expectEqual(@as(u32, 5), diags.items[0].line);
+}
+
+test "record table" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var diags: std.ArrayList(Diag) = .empty;
+    const cfg = parseForTest(
+        \\[record]
+        \\format = "gif"
+        \\fps = 61
+        \\encoder = "vaapi"
+        \\audio = "mic"
+        \\countdown = 0
+        \\
+    , &diags, arena);
+    try testing.expectEqual(RecFormat.gif, cfg.rec_format);
+    try testing.expectEqual(@as(u32, 30), cfg.rec_fps); // out of range: kept default
+    try testing.expectEqual(ffmpeg.Encoder.vaapi, cfg.rec_encoder.?);
+    try testing.expectEqual(ffmpeg.Audio{ .mic = true }, cfg.rec_audio);
+    try testing.expectEqual(@as(u32, 0), cfg.rec_countdown);
+    try testing.expectEqual(@as(usize, 1), diags.items.len);
 }
 
 test "saveDir expands ~" {

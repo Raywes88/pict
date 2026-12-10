@@ -21,8 +21,13 @@ const Config = config.Config;
 const ocr = @import("ocr.zig");
 const notify = @import("notify.zig");
 const binds = @import("binds.zig");
+const geom = @import("geom.zig");
+const ffmpeg = @import("record/ffmpeg.zig");
+const bench = @import("record/bench.zig");
+const Recorder = @import("record/Recorder.zig");
+const control = @import("record/control.zig");
 
-pub const version = "1.0.0";
+pub const version = "1.1.0";
 
 pub fn main(init: std.process.Init) u8 {
     const arena = init.arena.allocator();
@@ -56,7 +61,19 @@ pub fn main(init: std.process.Init) u8 {
             };
             return 0;
         },
-        .serve_clipboard => |s| return clipboard.serve(s.data_fd, s.ready_fd, if (s.text) .text else .png),
+        .serve_clipboard => |s| return clipboard.serve(s.data_fd, s.ready_fd, switch (s.kind) {
+            .png => .png,
+            .text => .text,
+            .file => .file,
+        }),
+        .record_bench => |o| return recordBench(init, o) catch |err| {
+            std.debug.print("pict: {s}\n", .{describe(err)});
+            return 2;
+        },
+        .record_ctl => |cmd| return recordCtl(init, cmd) catch |err| {
+            std.debug.print("pict: {s}\n", .{describe(err)});
+            return 2;
+        },
         .run => |o| return run(init, &cfg, o) catch |err| {
             std.debug.print("pict: {s}\n", .{describe(err)});
             return 2;
@@ -84,6 +101,7 @@ fn run(init: std.process.Init, cfg: *const Config, o: cli.Options) !u8 {
     const gpa = init.gpa;
 
     if (o.edit_path) |p| return editFile(init, cfg, o, p);
+    if (o.record) return Recorder.run(init, cfg, o);
 
     var t = Timings.init(io, o.timings);
     if (o.delay_s > 0) try io.sleep(.fromSeconds(o.delay_s), .awake);
@@ -304,6 +322,65 @@ fn editFile(init: std.process.Init, cfg: *const Config, o: cli.Options, path: []
     return @backingInt(Outcome.captured);
 }
 
+/// `--record-stop`, `--record-pause`, `--record-status`: talk to the running recorder.
+fn recordCtl(init: std.process.Init, cmd: cli.RecordCtl) !u8 {
+    const arena = init.arena.allocator();
+    const path = try control.socketPath(arena, init.environ_map);
+    const reply = try control.send(arena, path, @tagName(cmd)) orelse {
+        if (cmd == .status) {
+            try writeStdout(init.io, control.idle_status ++ "\n");
+            return 0;
+        }
+        std.debug.print("pict: no recording is running\n", .{});
+        return 1;
+    };
+    if (cmd == .status or std.mem.startsWith(u8, reply, "error")) {
+        try printStdout(init.io, "{s}\n", .{reply});
+    }
+    return if (std.mem.startsWith(u8, reply, "error")) 1 else 0;
+}
+
+/// `pict --record-bench`: the Phase 5.0 capture/encode measurement.
+fn recordBench(init: std.process.Init, o: cli.Options) !u8 {
+    const gpa = init.gpa;
+    const arena = init.arena.allocator();
+    const client = try Client.connect(gpa);
+    defer client.deinit();
+    if (client.outputs.items.len == 0) return error.NoOutputs;
+    const ipc = niri.Ipc.fromEnv(init.io, gpa, init.environ_map);
+
+    var out = focusedOutput(ipc, client);
+    var region: ?geom.Rect = null;
+    if (init.environ_map.get("PICT_BENCH_REGION")) |spec| {
+        const colon = std.mem.indexOfScalar(u8, spec, ':') orelse return error.BadBenchRegion;
+        out = client.findOutput(spec[0..colon]) orelse return error.BadBenchRegion;
+        var it = std.mem.splitScalar(u8, spec[colon + 1 ..], ',');
+        var v: [4]i32 = undefined;
+        for (&v) |*x| x.* = std.fmt.parseInt(i32, it.next() orelse return error.BadBenchRegion, 10) catch return error.BadBenchRegion;
+        region = .{ .x = v[0], .y = v[1], .w = v[2], .h = v[3] };
+    }
+    const cache_dir = try cacheDir(arena, init.environ_map);
+    const enc: ?ffmpeg.Encoder = if (o.bench_no_encode) null else o.encoder orelse ffmpeg.pick(init.io, arena, cache_dir, "/dev/dri/renderD128");
+    try bench.run(gpa, client, .{
+        .output = out,
+        .region = region,
+        .fps = o.fps orelse 30,
+        .seconds = o.bench_seconds,
+        .encoder = enc,
+        .damage = o.bench_damage,
+        .cursor = if (o.cursor_set) o.cursor else true,
+        .repeat_every_tick = init.environ_map.get("PICT_BENCH_REPEAT") != null,
+    });
+    return 0;
+}
+
+/// $XDG_CACHE_HOME/pict, else ~/.cache/pict.
+pub fn cacheDir(arena: Allocator, env: *const std.process.Environ.Map) ![]const u8 {
+    if (env.get("XDG_CACHE_HOME")) |x| if (x.len > 0) return std.fmt.allocPrint(arena, "{s}/pict", .{x});
+    const home = env.get("HOME") orelse return error.NoHome;
+    return std.fmt.allocPrint(arena, "{s}/.cache/pict", .{home});
+}
+
 /// `pict --print-niri-binds`.
 fn printNiriBinds(init: std.process.Init) !void {
     const io = init.io;
@@ -336,7 +413,7 @@ fn exeName(init: std.process.Init) ![]const u8 {
     return self;
 }
 
-fn focusedOutput(ipc: ?niri.Ipc, client: *Client) *Client.Output {
+pub fn focusedOutput(ipc: ?niri.Ipc, client: *Client) *Client.Output {
     if (ipc) |nipc| {
         var buf: [128]u8 = undefined;
         if (nipc.focusedOutputName(&buf)) |maybe| {
@@ -485,7 +562,7 @@ pub const Timings = struct {
         t.last = now;
     }
 
-    fn report(t: *Timings, w: u32, h: u32, out_len: usize, what: []const u8) void {
+    pub fn report(t: *Timings, w: u32, h: u32, out_len: usize, what: []const u8) void {
         if (!t.enabled) return;
         std.debug.print("pict timings ({d}x{d}, {d} KiB {s}):\n", .{ w, h, out_len / 1024, what });
         for (t.marks[0..t.n]) |m| std.debug.print("  {s:<10} {d:>8.2} ms\n", .{ m.name, ms(m.ns) });
@@ -518,4 +595,10 @@ test {
     _ = @import("ocr.zig");
     _ = @import("notify.zig");
     _ = @import("binds.zig");
+    _ = ffmpeg;
+    _ = @import("record/writer.zig");
+    _ = @import("record/control.zig");
+    _ = @import("record/Recorder.zig");
+    _ = @import("record/indicator.zig");
+    _ = @import("clipboard.zig");
 }

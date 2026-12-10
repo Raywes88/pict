@@ -5,10 +5,10 @@ a clone of windows snip tool written (vibe-coded) in zig for my wayland+niri des
 It's fast and native: raw Wayland, wl_shm and Cairo, with no toolkit and no GPU API. See
 [PLAN.md](PLAN.md) for the architecture and roadmap.
 
-**Status:** 1.0.0. Region, freeform, window and fullscreen capture, monitor-spanning
+**Status:** 1.1.0. Region, freeform, window and fullscreen capture, monitor-spanning
 selections, an annotation editor that opens after each capture, a config file, a niri binds
-generator, and copying text out of a snip (OCR). Screen recording is planned in
-[RECORDING.md](RECORDING.md).
+generator, copying text out of a snip (OCR), and [screen recording](#recording) to MP4, WebM
+or GIF with optional sound.
 
 ## Build
 
@@ -18,6 +18,10 @@ and notifications). All are standard on CachyOS/Arch.
 
 OCR is optional: install `tesseract` and `tesseract-data-eng` (or other languages). pict loads
 libtesseract only when you copy text, so it builds and runs without it.
+
+Recording needs the `ffmpeg` command at run time (and nothing at build time). For hardware
+encoding, ffmpeg needs NVENC (NVIDIA) or VA-API (`intel-media-driver` or Mesa) support, as
+Arch's ffmpeg has; otherwise it uses libx264.
 
 ```sh
 zig build -Doptimize=ReleaseFast --prefix ~/.local   # installs ~/.local/bin/pict
@@ -50,6 +54,45 @@ including ones at different scales (the result uses the highest scale).
 hover-snap. Anywhere else, clicking captures the focused window through niri's own window
 screenshot. niri puts that image on the clipboard too, even with `--no-copy`. Newer niri
 reports tiled window positions as well, and pict uses them automatically.
+
+## Recording
+
+```sh
+pict --record                    # drag an area (or click for the whole monitor), 3-2-1, record
+pict --record                    # ...the same command again stops it
+pict --record --fullscreen       # the focused monitor
+pict --record --audio both       # with system sound and the microphone (system, mic, both)
+pict --record --fps 60
+pict --record --format gif       # or webm; converted when you stop
+pict --record-pause              # pause, and again to resume
+pict --record-stop               # stop (Esc in the selection, or the bind again in the countdown, cancels)
+pict --record-status             # one line of JSON, for a waybar custom module
+```
+
+The area is chosen over the live screen, on one monitor. A countdown runs in the middle of it,
+then a red dashed border marks it and a small pill outside it shows the time, pause and stop.
+Neither is ever in the video: pict captures only the area, and draws both outside it. A
+full-monitor recording has no outside, so it shows a notification with the stop key instead.
+
+When you stop, the video is saved to `~/Videos/Screencasts/Recording_%Y-%m-%d_%H-%M-%S.mp4`
+(see `[record]` in [Config](#config)) and copied to the clipboard as a file, so it pastes into a
+chat or a file manager. A notification gives its length and size and has an Open button.
+
+**How it works:** pict streams the area with wlr-screencopy and pipes raw frames to `ffmpeg`,
+which encodes H.264 with NVENC on NVIDIA, VA-API on Intel or AMD, and libx264 otherwise. The
+first recording tries them in that order and caches the winner in `~/.cache/pict/encoder`. An
+unchanged screen costs almost nothing: pict sends a frame only when something changed (or
+once a second), and ffmpeg holds the last one. The recording is written to MKV segments in
+`~/.cache/pict` (pausing starts a new one), then remuxed into the MP4 in well under a second.
+WebM (VP9) and GIF are converted from those segments after you stop. If pict is killed, ffmpeg
+still finishes the segment, and the next `pict --record` saves it and tells you.
+
+**Sound:** `system` records what's playing (`@DEFAULT_MONITOR@`), `mic` the default input,
+and `both` mixes them. Each segment's sound is cut to its first frame, and pausing stops both.
+
+**Not yet:** windows (niri 26.04 can't hand a window to a screencopy client), areas spanning
+monitors, and a trim/preview window. [RECORDING.md](RECORDING.md) has the design and the
+measurements.
 
 ### The editor
 
@@ -97,8 +140,12 @@ binds {
     Mod+Print hotkey-overlay-title="Snip straight to the clipboard" { spawn "pict" "--copy-only"; }
     Mod+Shift+T hotkey-overlay-title="Copy text from the screen" { spawn "pict" "--ocr"; }
     Mod+Shift+Print hotkey-overlay-title="Snip in 5 seconds" { spawn "pict" "--delay" "5"; }
+    Mod+Shift+R hotkey-overlay-title="Record the screen (again to stop)" { spawn "pict" "--record"; }
 }
 ```
+
+`Mod+Shift+R` is niri's default `switch-preset-window-height`, so with a stock config the
+record bind lands on `Mod+Alt+R`.
 
 ## Config
 
@@ -117,6 +164,7 @@ mkdir -p ~/.config/pict && pict --print-config > ~/.config/pict/config.toml
 | `[editor]` | `open`, `auto_copy`, `confirm_close`, `tool`, `font` (any fontconfig name), `palette` (8 `"#rrggbb"`), `highlighter_color` |
 | `[editor.sizes]` | starting size per tool: `pen`, `highlighter`, `eraser`, `line`, `arrow`, `rect`, `ellipse`, `text`, `blur`, `pixelate` |
 | `[ocr]` | `language` (e.g. `"eng+deu"`), `notify` |
+| `[record]` | `dir`, `filename`, `format` (mp4, webm, gif), `fps`, `encoder` (auto, nvenc, vaapi, x264), `quality`, `audio` (none, system, mic, both), `countdown`, `cursor`, `show_border`, `copy` |
 
 A mistake in the file is reported on stderr with its line number and skipped; the rest still
 applies, so a broken config never stops a capture.
@@ -144,6 +192,13 @@ protocol it falls back to `wl-copy`. Set `PICT_DEBUG=1` to keep that process's s
 `PICT_TEST_AUTOSELECT="DP-3:200,200,800,500"` (physical pixels on that output) drives the
 overlay without input. It maps the overlay, drags in two steps and confirms. Use it for smoke
 tests, then compare with `grim -g`.
+
+`PICT_TEST_RECORD="seconds=4,pause=1-2"` stops a recording after 4 s, paused from 1 s to 2 s.
+With `PICT_TEST_AUTOSELECT` (or `--fullscreen`) that scripts a whole recording; check the result
+with `ffprobe`. `PICT_DEBUG=1` prints the ffmpeg command lines and keeps their log in
+`~/.cache/pict`. `pict --record-bench [--seconds N] [--no-damage] [--encoder none]` streams
+the focused monitor (or `PICT_BENCH_REGION="OUTPUT:x,y,w,h"`) to ffmpeg's null muxer and
+reports frame rate, drops, write times and CPU use.
 
 `PICT_TEST_EDITOR="tool rect; drag 20 20 200 120; key ctrl+z; dump /tmp/ui.png; save /tmp/out.png; quit"`
 scripts the editor one frame at a time (image-pixel coordinates). The full command list is at

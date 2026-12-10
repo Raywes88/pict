@@ -45,6 +45,51 @@ pub fn saveNew(io: Io, gpa: Allocator, t: Target, bytes: []const u8, ext: []cons
     return error.TooManyCollisions;
 }
 
+/// Create an empty new file named from `t` (never overwriting) for another program to
+/// fill, and return its absolute path (owned by `gpa`). `when` is the time to name it
+/// after (null: now).
+pub fn reserveNew(io: Io, gpa: Allocator, t: Target, ext: []const u8, when: ?c.time_t) ![]u8 {
+    try Io.Dir.cwd().createDirPath(io, t.dir);
+    var stamp_buf: [256]u8 = undefined;
+    const stamp = if (when) |tt| try stemAt(&stamp_buf, t.template, tt) else try fileStem(&stamp_buf, t.template);
+    var n: u32 = 0;
+    while (n < 1000) : (n += 1) {
+        const name = if (n == 0)
+            try std.fmt.allocPrint(gpa, "{s}.{s}", .{ stamp, ext })
+        else
+            try std.fmt.allocPrint(gpa, "{s}-{d}.{s}", .{ stamp, n, ext });
+        defer gpa.free(name);
+        const full = try std.fs.path.join(gpa, &.{ t.dir, name });
+        const file = Io.Dir.cwd().createFile(io, full, .{ .exclusive = true }) catch |err| switch (err) {
+            error.PathAlreadyExists => {
+                gpa.free(full);
+                continue;
+            },
+            else => {
+                gpa.free(full);
+                return err;
+            },
+        };
+        file.close(io);
+        return full;
+    }
+    return error.TooManyCollisions;
+}
+
+/// Like `fileStem`, for time `when` instead of now.
+pub fn stemAt(buf: []u8, template: [:0]const u8, when: c.time_t) ![]const u8 {
+    var tt = when;
+    var tm: c.struct_tm = undefined;
+    if (c.localtime_r(&tt, &tm) == null) return error.LocalTimeFailed;
+    const n = c.strftime(buf.ptr, buf.len, template.ptr, &tm);
+    if (n == 0) return if (template.len == 0) "Recording" else error.TemplateTooLong;
+    for (buf[0..n]) |*ch| if (ch.* == '/') {
+        ch.* = '_';
+    };
+    if (std.mem.trim(u8, buf[0..n], " .").len == 0) return "Recording";
+    return buf[0..n];
+}
+
 /// Save to an explicit path (overwrites). Returns the path as given (owned by `gpa`).
 pub fn saveTo(io: Io, gpa: Allocator, path: []const u8, bytes: []const u8) ![]u8 {
     const file = try Io.Dir.cwd().createFile(io, path, .{});

@@ -209,10 +209,24 @@ Config file, niri binds generator, OCR.
   (130 ms OCR, 190 ms end to end; swaync received the notification).
 - **Not tested by hand:** OCR on real-world screens (small UI fonts, code, mixed languages).
 
-### Phase 5 — screen recording (planned)
+### Phase 5 — screen recording
 
-Spec: [RECORDING.md](RECORDING.md). In short: a wlr-screencopy streaming loop over a live
-region overlay, raw frames piped to `ffmpeg` (NVENC on kotov, VA-API on xarl, x264 fallback),
-MKV while recording and a remux to MP4 on stop, one bind that toggles start and stop through a
-control socket, and optional system/mic audio. It starts with a measurement spike (5.0) to
-settle whether shm and a pipe keep up at 30 fps.
+Spec and results: [RECORDING.md](RECORDING.md) (§11 is what was built).
+
+**Status (2026-12-10):** phases 5.0 to 5c built and verified on kotov and xarl; released as
+1.1.0. A wlr-screencopy streaming loop over a live region overlay pipes raw frames to `ffmpeg`
+(NVENC on kotov, VA-API on xarl, x264 fallback, chosen once and cached). Recordings are MKV
+segments (one per pause), cut to the exact stop time and remuxed to MP4, or converted to WebM
+(VP9) or GIF. One bind toggles start and stop through a control socket; `--record-pause` and
+`--record-status` use the same socket. Optional system and mic audio, a countdown, a dashed
+border and a pill outside the region, a notification with Open, and the file on the
+clipboard. Orphaned segments are recovered on the next start.
+- **Code:** `src/record/`: `Recorder.zig` (state machine and event loop), `stream.zig`
+  (screencopy ring), `writer.zig` (non-blocking, cropping pipe writer), `Pipeline.zig`
+  (stream → writer → ffmpeg for one segment), `ffmpeg.zig` (argv, process, progress,
+  finishing passes, encoder choice), `indicator.zig` (countdown, border, pill),
+  `control.zig` (socket), `bench.zig` (`--record-bench`, the 5.0 spike).
+- **Not yet verified** (needed an unlocked, idle screen): overlay latency, frame accuracy, A/V
+  sync and pasting into apps. See RECORDING.md §11.4.
+- **5d** (windows, spanning monitors, dmabuf, a trim window, `ext-image-copy-capture`) is not
+  started.

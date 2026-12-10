@@ -6,6 +6,11 @@
 //! top carries the dim, the selection outline and the label. It's redrawn only where
 //! the selection changed, and only that damage is sent to the compositor.
 //!
+//! Live mode (`selectLive`, for recordings) has no frozen frame: the base surface is a
+//! transparent 1×1 buffer stretched over the output, so the dim and the hole sit over
+//! the live screen. A selection stays on the output it starts on, and a click without a
+//! drag picks that whole output.
+//!
 //! Selections are kept in canvas pixels (layout.zig) so they can span outputs.
 
 const Overlay = @This();
@@ -60,6 +65,18 @@ pub const Options = struct {
     /// doesn't report tiled window positions).
     fallback_window: ?u64 = null,
     autoselect: ?Auto = null,
+    /// Live selection for a recording (see `selectLive`).
+    live: bool = false,
+    /// Wake the loop when `fd` is readable; cancel the selection if `handler` says so.
+    interrupt: ?Interrupt = null,
+};
+
+pub const Interrupt = struct {
+    /// Up to 4 fds to wake on.
+    fds: []const i32,
+    ctx: *anyopaque,
+    /// Returns true to cancel the selection.
+    handler: *const fn (ctx: *anyopaque) bool,
 };
 
 pub const Result = union(enum) {
@@ -111,6 +128,54 @@ measure_cr: ?*c.cairo_t = null,
 
 /// Run the selector over `frames` (one per output). Returns null if cancelled.
 pub fn select(client: *Client, frames: []Frame, opts: Options) !?Selected {
+    if (frames.len > layout_mod.max_outputs) return error.TooManyOutputs;
+    var bases: [layout_mod.max_outputs]Base = undefined;
+    for (frames, 0..) |*f, i| {
+        const b = f.buffer.?;
+        bases[i] = .{ .output = f.output, .buffer = b, .pw = b.width, .ph = b.height, .opaque_base = true };
+    }
+    return run(client, bases[0..frames.len], opts);
+}
+
+/// Live selection over every output (no capture first), for recordings. The result is
+/// always a rect on a single output.
+pub fn selectLive(client: *Client, opts_in: Options) !?Selected {
+    const outputs = client.outputs.items;
+    if (outputs.len > layout_mod.max_outputs) return error.TooManyOutputs;
+    if (client.shm == null) return error.NoShm;
+    var opts = opts_in;
+    opts.live = true;
+    opts.mode = .region;
+    const clear = try shm.Buffer.create(client.gpa, client.shm.?, 1, 1, 4, .argb8888);
+    defer clear.destroy(client.gpa);
+    @memset(clear.data, 0);
+    var bases: [layout_mod.max_outputs]Base = undefined;
+    for (outputs, 0..) |o, i| {
+        const size = physicalSize(o);
+        bases[i] = .{ .output = o, .buffer = clear, .pw = size[0], .ph = size[1], .opaque_base = false };
+    }
+    return run(client, bases[0..outputs.len], opts);
+}
+
+/// An output's upright size in physical pixels.
+pub fn physicalSize(o: *const Client.Output) [2]u32 {
+    var w: u32 = @intCast(@max(1, o.mode_w));
+    var h: u32 = @intCast(@max(1, o.mode_h));
+    const t = @backingInt(o.transform);
+    if (t == 1 or t == 3 or t == 5 or t == 7) std.mem.swap(u32, &w, &h);
+    return .{ w, h };
+}
+
+/// What one output's base surface shows: a frozen frame, or (live) a clear pixel.
+const Base = struct {
+    output: *Client.Output,
+    buffer: *shm.Buffer,
+    pw: u32,
+    ph: u32,
+    opaque_base: bool,
+};
+
+fn run(client: *Client, bases: []const Base, opts: Options) !?Selected {
     const gpa = client.gpa;
     const compositor = client.compositor orelse return error.NoCompositor;
     const layer_shell = client.layer_shell orelse return error.NoLayerShell;
@@ -118,7 +183,6 @@ pub fn select(client: *Client, frames: []Frame, opts: Options) !?Selected {
     const subcompositor = client.subcompositor orelse return error.NoSubcompositor;
     const seat = client.seat orelse return error.NoSeat;
     if (!client.seat_caps.pointer) return error.NoSeat;
-    if (frames.len > layout_mod.max_outputs) return error.TooManyOutputs;
 
     var ov: Overlay = .{ .gpa = gpa, .client = client, .opts = opts, .outs = &.{} };
     defer ov.teardown();
@@ -127,10 +191,10 @@ pub fn select(client: *Client, frames: []Frame, opts: Options) !?Selected {
     ov.measure_cr = c.cairo_create(ov.measure_surf);
     ov.xkb_ctx = c.xkb_context_new(c.XKB_CONTEXT_NO_FLAGS);
 
-    ov.outs = try gpa.alloc(OutSurface, frames.len);
+    ov.outs = try gpa.alloc(OutSurface, bases.len);
     for (ov.outs) |*os| os.* = .{}; // so teardown is safe on partial init
-    for (frames, ov.outs, 0..) |*f, *os, i| {
-        try os.init(&ov, i, f, compositor, subcompositor, layer_shell, viewporter);
+    for (bases, ov.outs, 0..) |b, *os, i| {
+        try os.init(&ov, i, b, compositor, subcompositor, layer_shell, viewporter);
     }
     ov.relayout();
 
@@ -145,7 +209,18 @@ pub fn select(client: *Client, frames: []Frame, opts: Options) !?Selected {
     }
 
     while (ov.state == .pending) {
-        try client.dispatch();
+        if (opts.interrupt) |irq| {
+            var extra: [4]std.posix.pollfd = undefined;
+            const n = @min(irq.fds.len, extra.len);
+            for (irq.fds[0..n], extra[0..n]) |fd, *e| e.* = .{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 };
+            try client.dispatchPoll(extra[0..n], -1);
+            const woke = for (extra[0..n]) |e| {
+                if (e.revents & std.posix.POLL.IN != 0) break true;
+            } else false;
+            if (woke and irq.handler(irq.ctx)) ov.state = .cancelled;
+        } else {
+            try client.dispatch();
+        }
         while (ov.state == .pending) {
             for (ov.outs) |*os| if (os.dirty) os.render();
             const a = opts.autoselect orelse break;
@@ -264,6 +339,8 @@ fn labelText(ov: *const Overlay, buf: []u8) ?[:0]const u8 {
         .none => {
             if (ov.opts.mode == .window and ov.opts.fallback_window != null)
                 return std.fmt.bufPrintSentinel(buf, "click: focused window", .{}, 0) catch null;
+            if (ov.opts.live)
+                return std.fmt.bufPrintSentinel(buf, "Drag an area to record \u{00b7} click: whole screen \u{00b7} Esc: cancel", .{}, 0) catch null;
             return null;
         },
     }
@@ -328,7 +405,7 @@ fn stepAutoselect(ov: *Overlay, a: Auto) bool {
     switch (ov.opts.mode) {
         .region => switch (ov.auto_stage) {
             0 => {
-                ov.sel.begin(ov.layout.bounds, roundPt(toC(o, k, x0, y0)));
+                ov.sel.begin(if (ov.opts.live) ov.layout.rects[a.output] else ov.layout.bounds, roundPt(toC(o, k, x0, y0)));
                 ov.sel.update(roundPt(toC(o, k, x0 + w / 2, y0 + h / 2)));
             },
             1 => ov.sel.update(roundPt(toC(o, k, x0 + w, y0 + h))),
@@ -418,7 +495,8 @@ const OutSurface = struct {
     ov: *Overlay = undefined,
     idx: usize = 0,
     output: *Client.Output = undefined,
-    frame: *Frame = undefined,
+    base: *shm.Buffer = undefined,
+    opaque_base: bool = true,
 
     surface: ?*wl.Surface = null,
     layer: ?*zwlr.LayerSurfaceV1 = null,
@@ -447,14 +525,13 @@ const OutSurface = struct {
         os: *OutSurface,
         ov: *Overlay,
         idx: usize,
-        frame: *Frame,
+        b: Base,
         compositor: *wl.Compositor,
         subcompositor: *wl.Subcompositor,
         layer_shell: *zwlr.LayerShellV1,
         viewporter: *wp.Viewporter,
     ) !void {
-        const fb = frame.buffer.?;
-        os.* = .{ .ov = ov, .idx = idx, .output = frame.output, .frame = frame, .pw = fb.width, .ph = fb.height };
+        os.* = .{ .ov = ov, .idx = idx, .output = b.output, .base = b.buffer, .opaque_base = b.opaque_base, .pw = b.pw, .ph = b.ph };
 
         const surface = try compositor.createSurface();
         os.surface = surface;
@@ -478,7 +555,7 @@ const OutSurface = struct {
         ui.setInputRegion(empty);
         empty.destroy();
 
-        const layer = try layer_shell.getLayerSurface(surface, frame.output.wl_output, .overlay, "pict");
+        const layer = try layer_shell.getLayerSurface(surface, b.output.wl_output, .overlay, if (b.opaque_base) "pict" else "pict-rec-select");
         os.layer = layer;
         layer.setAnchor(.{ .top = true, .bottom = true, .left = true, .right = true });
         layer.setExclusiveZone(-1);
@@ -527,7 +604,7 @@ const OutSurface = struct {
 
         switch (ov.shape()) {
             .none => {
-                // Window-mode hint follows the cursor on the pointer's output.
+                // Window-mode and live hints follow the cursor on the pointer's output.
                 if (text != null and ov.pointer_out == os.idx) {
                     const p = ov.layout.toLocal(os.idx, (ov.pointerCanvas() orelse return .{})[0], ov.pointerCanvas().?[1]);
                     const off = 18.0 * os.pxScale();
@@ -739,13 +816,15 @@ const OutSurface = struct {
         os.ui_viewport.?.setDestination(lw, lh);
         if (!os.configured) {
             const surface = os.surface.?;
-            surface.attach(os.frame.buffer.?.wl_buffer, 0, 0);
-            surface.damageBuffer(0, 0, @intCast(os.pw), @intCast(os.ph));
-            const opaque_region = os.ov.client.compositor.?.createRegion() catch null;
-            if (opaque_region) |r| {
-                r.add(0, 0, lw, lh);
-                surface.setOpaqueRegion(r);
-                r.destroy();
+            surface.attach(os.base.wl_buffer, 0, 0);
+            surface.damageBuffer(0, 0, @intCast(os.base.width), @intCast(os.base.height));
+            if (os.opaque_base) {
+                const opaque_region = os.ov.client.compositor.?.createRegion() catch null;
+                if (opaque_region) |r| {
+                    r.add(0, 0, lw, lh);
+                    surface.setOpaqueRegion(r);
+                    r.destroy();
+                }
             }
             os.configured = true;
             os.ov.relayout();
@@ -850,7 +929,11 @@ fn pointerListener(_: *wl.Pointer, event: wl.Pointer.Event, ov: *Overlay) void {
 fn onPress(ov: *Overlay) void {
     const p = ov.pointerCanvas() orelse return;
     switch (ov.opts.mode) {
-        .region => ov.sel.begin(ov.layout.bounds, roundPt(p)),
+        .region => {
+            // Live (recording) selections stay on the output they start on.
+            const bounds = if (ov.opts.live) ov.layout.rects[ov.pointer_out orelse return] else ov.layout.bounds;
+            ov.sel.begin(bounds, roundPt(p));
+        },
         .freeform => ov.lasso.begin(ov.gpa, ov.layout.bounds, p) catch return,
         .window => return ov.clickWindow(),
     }
@@ -863,8 +946,10 @@ fn onRelease(ov: *Overlay) void {
             if (!ov.sel.dragging) return;
             ov.sel.dragging = false;
             if (ov.sel.rect() == null) {
-                ov.sel.clear(); // a click without a drag selects nothing
+                const bounds = ov.sel.bounds;
+                ov.sel.clear(); // a click without a drag selects nothing...
                 ov.markAllDirty();
+                if (ov.opts.live) ov.finish(.{ .rect = bounds }); // ...except live: the whole output
             } else if (!ov.opts.adjust) {
                 ov.confirmRegion();
             }
@@ -884,6 +969,8 @@ fn onPointerMoved(ov: *Overlay) void {
             const p = ov.pointerCanvas() orelse return;
             ov.sel.update(roundPt(p));
             ov.markAllDirty();
+        } else if (ov.opts.live and ov.sel.rect() == null) {
+            ov.markAllDirty(); // the hint follows the cursor
         },
         .freeform => if (ov.lasso.dragging) {
             const p = ov.pointerCanvas() orelse return;

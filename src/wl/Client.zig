@@ -106,6 +106,30 @@ pub fn dispatch(self: *Client) !void {
     if (self.display.dispatch() != .SUCCESS) return error.WaylandDispatchFailed;
 }
 
+/// Wait for Wayland events or for one of `extra` to become ready (their `revents` are
+/// filled in), then dispatch what arrived. `timeout_ms` < 0 waits indefinitely.
+pub fn dispatchPoll(self: *Client, extra: []std.posix.pollfd, timeout_ms: i32) !void {
+    const display = self.display;
+    if (display.dispatchPending() != .SUCCESS) return error.WaylandDispatchFailed;
+    while (!display.prepareRead()) {
+        if (display.dispatchPending() != .SUCCESS) return error.WaylandDispatchFailed;
+    }
+    _ = display.flush();
+    var fds: [9]std.posix.pollfd = undefined;
+    const n = @min(extra.len, fds.len - 1);
+    fds[0] = .{ .fd = display.getFd(), .events = std.posix.POLL.IN, .revents = 0 };
+    for (extra[0..n], 1..) |e, i| fds[i] = .{ .fd = e.fd, .events = e.events, .revents = 0 };
+    _ = std.posix.poll(fds[0 .. n + 1], timeout_ms) catch 0;
+    if (fds[0].revents & std.posix.POLL.IN != 0) {
+        if (display.readEvents() != .SUCCESS) return error.WaylandReadFailed;
+    } else {
+        display.cancelRead();
+    }
+    if (fds[0].revents & (std.posix.POLL.HUP | std.posix.POLL.ERR) != 0) return error.WaylandDisconnected;
+    for (extra[0..n], 1..) |*e, i| e.revents = fds[i].revents;
+    if (display.dispatchPending() != .SUCCESS) return error.WaylandDispatchFailed;
+}
+
 pub fn findOutput(self: *Client, name: []const u8) ?*Output {
     for (self.outputs.items) |o| {
         if (o.name) |n| if (std.mem.eql(u8, n, name)) return o;

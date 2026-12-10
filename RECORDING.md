@@ -1,8 +1,8 @@
 # Screen recording: plan (Phase 5)
 
-**Status:** proposal, not started. Written 2026-11-24, right after 1.0.0. Facts marked
-*verified* were checked on kotov and xarl that day; everything else is a design choice or an
-open question, and is labelled as one.
+**Status:** built 2026-12-10 and released as 1.1.0 (phases 5.0 to 5c; 5d not started). §1–§10
+are the plan as written on 2026-11-24, right after 1.0.0. **§11 records what was built, where
+it differs from the plan, and what was measured.** Where they disagree, §11 is right.
 
 Recording was the stretch goal in the original brief ("local screen recording, MP4/WebM/GIF").
 This document is the spec to build it from. It deliberately reuses what 1.0 already has:
@@ -382,3 +382,105 @@ Test hooks follow 1.0's `PICT_TEST_*` pattern:
 4. **Save location:** `~/Videos/Screencasts/`.
 5. **Preview window after stop:** skip it in v1 (recommended; notification plus clipboard
    only), or include it.
+
+---
+
+## 11. As built (2026-12-10)
+
+### 11.1 The 5.0 spike: Go on both machines
+
+`pict --record-bench` streams screencopy into ffmpeg's null muxer. With `--no-damage` it
+copies every tick instead of waiting for damage, the worst case.
+
+| | kotov (RTX 2080, `h264_nvenc`) | xarl (UHD 620, `h264_vaapi`) |
+|---|---|---|
+| Full monitor, 30 fps, copy every tick | 2560×1440: 0.33% dropped | 1920×1080: 0% |
+| Full monitor, 60 fps | 0.67% dropped | 0% |
+| Where the drops are | all in the ~100 ms while NVENC opens on the first frame | none |
+| pict CPU, full monitor 30 fps | 6.3% of a core (9.6% before trimming the copy path) | see §11.4 |
+
+- **`copy_with_damage` does block on an idle screen:** 6 copies in 5 s on kotov. That's what
+  makes an idle recording nearly free (§11.2, first point).
+- **NVENC first-frame stall:** ffmpeg stops reading for ~450 ms while NVENC creates its CUDA
+  context on the first frame, which dropped ~7% of a 5 s run. `-init_hw_device cuda` at
+  start-up moves that work into the countdown and leaves ~100 ms.
+- **VA-API colour conversion:** BGRX→NV12 in swscale cost ffmpeg 143% of a core on xarl
+  (8.9 s CPU per 10 s of 1080p30). `hwupload,scale_vaapi` does it on the GPU for 2.35 s.
+
+### 11.2 Changed from the plan
+
+- **Frames are sent when they change, not on every tick.** ffmpeg reads them with
+  `-use_wallclock_as_timestamps 1 -framerate 1000` and the `fps` filter resamples to a constant
+  rate, holding each frame for as long as it was on screen. An unchanged screen sends one
+  frame a second (a heartbeat). `-fps_mode cfr` was rejected: it trusts the decoder's duration
+  guess, which is the gap *before* a frame, and stretched idle stretches.
+- **With audio, every tick sends a frame.** ffmpeg stops reading a live input that runs
+  ahead of the others, so sparse video starved the audio inputs and lost the first ~2.5 s of
+  sound in an idle recording.
+- **A segment starts and ends with a frame sent twice.** At the end the two copies are 5 ms
+  apart, because ffmpeg gives a last frame the gap before it as its duration (a 1 s heartbeat
+  made recordings a second long). At the start the copy makes the `fps` filter pass the first
+  frame on at once, so the encoder (which ffmpeg opens on its first frame) opens immediately.
+- **No B-frames, and each segment is cut at its stop time** with the concat demuxer's
+  `outpoint`. `outpoint` cuts by DTS, which equals PTS only without B-frames. Durations land
+  within a frame: 2.966 s for 3 s at 30 fps, on all three encoders.
+- **A/V sync without waiting for `out_time`:** both inputs carry wall-clock timestamps (video
+  from arrival, PulseAudio its own under `-copyts`), each shifted by the segment's start with
+  `-itsoffset`, and `atrim=start=0` drops what the devices heard before it. The devices open
+  during the countdown, so they're ready when recording starts.
+- **Pause and resume use segments.** Each segment is a new ffmpeg writing
+  `~/.cache/pict/rec-<pid>-<n>.<encoder>.mkv`. Without audio the next one starts during the
+  pause, so resuming doesn't wait for an encoder to open; with audio it would record the pause.
+- **NVENC colour:** NVENC converts BGRX itself, as BT.601 limited range (measured), but tags
+  RGB input as full-range GBR, which is invalid for 4:2:0. pict rewrites the stream's VUI with
+  `h264_metadata` and sets matching container tags (`smpte170m`). The other encoders convert
+  to BT.709.
+- **Rotated or flipped outputs** send whole buffers, and ffmpeg turns them upright
+  (`transpose`, `hflip`, `vflip`) and crops. Upright outputs are cropped while writing.
+- **MKV segments are flushed per packet** (`-flush_packets 1 -cluster_time_limit 1000`).
+  Without that, ffmpeg's muxer held the first ~32 KB (several seconds of an idle screen) in
+  memory, and a killed ffmpeg left an empty file.
+- **Encoder fallback:** ffmpeg creates its output file only after every encoder has opened, so
+  a first segment that dies with no file means the encoder failed (a bad option, or a driver
+  that refuses the size). pict deletes it, forgets the cached choice and carries on with the
+  next encoder. A crash after the file exists ends the recording early instead, keeping what
+  was written. (A first version guessed from ffmpeg's frame count, which stays 0 for seconds
+  on an idle screen. That mistook a crash 1 s in for a failed start, threw away the recorded
+  second and reported the wrong length.)
+- **The clipboard gets the file** as `text/uri-list`, `x-special/gnome-copied-files` and the
+  path as plain text.
+- **The live overlay's base surface** is a transparent 1×1 buffer stretched with
+  wp_viewporter. A click without a drag selects the whole monitor.
+- **The finished file is checked against the recording.** If it comes out clearly shorter
+  than the time recorded, the segments and the ffmpeg log are kept and the notification
+  says so. This happened once on xarl: a 0.3 s MP4 from ~2.8 s of `--audio both` with a
+  pause, with no error. It didn't recur in 13 more runs, and the files were gone, hence the
+  check.
+
+### 11.3 Verified
+
+| What | How | Result |
+|---|---|---|
+| Durations | `PICT_TEST_RECORD`, `ffprobe` | within a frame per segment, kotov and xarl, all encoders |
+| Tags | `ffprobe` | yuv420p, `tv` range, bt709 (VA-API, x264) or smpte170m (NVENC) |
+| Colour | first frame vs `grim` | within codec noise for MP4, WebM and GIF |
+| Rotation and scale (xarl) | 90, 180, 270, flipped-90, scale 1.5, and 90 at 1.5: first frame vs `grim`, full monitor and two regions | PSNR 29–34 dB everywhere (a wrong orientation gives ~10); an odd 601×361 region becomes 600×360 at the right offset |
+| Exports | `--format gif`, `--format webm --audio system` | GIF at 15 fps, capped at 960 px wide; WebM VP9 + Opus |
+| Audio | `system`, `mic`, `both`, with and without a pause, into a null sink | audio from the first frame; pause cuts both |
+| Control | second `--record`, `--record-pause`, `--record-status`, stale socket | correct in every state |
+| pict killed (`kill -9`) | then `pict --record` again | ffmpeg finished the segment, and it was recovered and announced |
+| ffmpeg killed mid-recording | `kill -9` on the segment's ffmpeg | stops early and says so; an idle screen can lose its last ~2 s (one heartbeat plus a cluster) |
+| Encoder fallback | VA-API given a bad option, through a PATH shim | fell back to libx264 at once and kept recording |
+| 10 minutes, full monitor (xarl, idle) | RSS every 10 s | a 599.966 s file for 600.0 s; pict flat at 27.5 MB and ffmpeg at 105–131 MB with no growth; 0 late frames; finished in 387 ms (43 MB). An idle 1080p screen still costs ~4.3 MB a minute, nearly all of it the keyframe every 2 s |
+
+### 11.4 Not verified yet
+
+Both machines were locked with their monitors off for most of the build. niri then paces
+frame callbacks at about one a second, which makes anything visual meaningless: the live
+overlay took ~1.1 s to appear, and a 1.0 snip's overlay took just as long.
+
+- **Bind to overlay latency** (target < 60 ms).
+- **Frame accuracy** (a counting test pattern) and **A/V sync** (a flash and a beep together).
+- **Pasting the file** into Discord, Firefox and Nautilus.
+- **`block-out-from "screen-capture"`** for the pill in full-monitor recordings (§3.6).
+- **pict's CPU on xarl** during a busy full-monitor recording.

@@ -2,6 +2,15 @@
 
 const std = @import("std");
 const Format = @import("image/codec.zig").Format;
+const ffmpeg = @import("record/ffmpeg.zig");
+pub const Audio = ffmpeg.Audio;
+pub const Encoder = ffmpeg.Encoder;
+
+/// Container/codec of a finished recording.
+pub const RecFormat = ffmpeg.OutFormat;
+
+/// Commands for a running recorder.
+pub const RecordCtl = enum { stop, pause, status };
 
 pub const Mode = enum { region, window, fullscreen, freeform };
 
@@ -30,9 +39,27 @@ pub const Options = struct {
     format: Format = .png,
     jpeg_quality: u8 = 92,
     timings: bool = false,
+
+    // Recording (`--record`). Null fields fall back to the [record] config.
+    record: bool = false,
+    fps: ?u32 = null,
+    audio: ?Audio = null,
+    /// Null: auto-select.
+    encoder: ?Encoder = null,
+    rec_format: ?RecFormat = null,
+    /// --cursor or --no-cursor was given (recordings default to [record] cursor).
+    cursor_set: bool = false,
+    /// `--record-bench`: seconds to stream, and whether to use copy_with_damage.
+    bench_seconds: u32 = 10,
+    bench_damage: bool = true,
+    /// `--record-bench --encoder none`: stream-copy, no encoding.
+    bench_no_encode: bool = false,
+    /// `--no-copy` was given (recordings otherwise follow [record] copy).
+    no_copy: bool = false,
 };
 
-pub const ServeArgs = struct { data_fd: i32, ready_fd: i32, text: bool = false };
+pub const ServeArgs = struct { data_fd: i32, ready_fd: i32, kind: ServeKind = .png };
+pub const ServeKind = enum { png, text, file };
 
 pub const Action = union(enum) {
     run: Options,
@@ -42,6 +69,10 @@ pub const Action = union(enum) {
     print_niri_binds,
     /// Internal: the forked clipboard owner (`pict __serve-clipboard <data_fd> <ready_fd>`).
     serve_clipboard: ServeArgs,
+    /// `--record-stop`, `--record-pause`, `--record-status`.
+    record_ctl: RecordCtl,
+    /// `--record-bench`: the capture/encode measurement spike.
+    record_bench: Options,
 };
 
 pub const Error = error{ UnknownFlag, MissingValue, InvalidValue, ConflictingFlags };
@@ -61,6 +92,17 @@ pub const usage =
     \\  --freeform          Draw a lasso; outside it is transparent
     \\  --edit <path>       Open an image (PNG, JPEG, WebP) in the editor
     \\  --ocr               Select an area, copy its text (no image, no editor)
+    \\  --record            Record a video of an area (click: the whole monitor) or,
+    \\                      with --fullscreen, the focused monitor. Run it again to stop
+    \\
+    \\Recording:
+    \\  --record-stop       Stop the running recording
+    \\  --record-pause      Pause or resume it
+    \\  --record-status     Print its state as JSON (a waybar custom module)
+    \\  --fps <n>           Frames per second, 1-60 (default 30)
+    \\  --audio <what>      none, system, mic or both (default none)
+    \\  --encoder <name>    auto, nvenc, vaapi or x264
+    \\  --format <fmt>      mp4, webm or gif (default mp4)
     \\
     \\Options:
     \\  --all               With --fullscreen: all outputs in one image
@@ -93,6 +135,9 @@ pub const usage =
     \\
     \\Defaults come from ~/.config/pict/config.toml (see --print-config); flags win.
     \\
+    \\While recording, a dashed border marks the area and a pill below it shows the time,
+    \\pause and stop. Recordings are saved to ~/Videos/Screencasts and copied as a file.
+    \\
     \\Exit status: 0 captured, 1 cancelled, 2 error.
     \\
 ;
@@ -103,13 +148,17 @@ pub fn parse(args: []const []const u8, base: Options, diag: *Diag) Error!Action 
     var mode_set = false;
     var copy_only = false;
     var no_copy = false;
+    var format_arg: ?[]const u8 = null;
+    var bench = false;
+    var encoder_arg: ?[]const u8 = null;
 
     if (args.len >= 1 and std.mem.eql(u8, args[0], "__serve-clipboard")) {
-        if (args.len != 3 and args.len != 4) return fail(diag, args[0], "expects <data_fd> <ready_fd> [png|text]", error.MissingValue);
+        if (args.len != 3 and args.len != 4) return fail(diag, args[0], "expects <data_fd> <ready_fd> [png|text|file]", error.MissingValue);
         const data_fd = std.fmt.parseInt(i32, args[1], 10) catch return fail(diag, args[1], "not an fd", error.InvalidValue);
         const ready_fd = std.fmt.parseInt(i32, args[2], 10) catch return fail(diag, args[2], "not an fd", error.InvalidValue);
-        const text = args.len == 4 and std.mem.eql(u8, args[3], "text");
-        return .{ .serve_clipboard = .{ .data_fd = data_fd, .ready_fd = ready_fd, .text = text } };
+        const kind: ServeKind = if (args.len == 4) std.meta.stringToEnum(ServeKind, args[3]) orelse
+            return fail(diag, args[3], "kind must be png, text or file", error.InvalidValue) else .png;
+        return .{ .serve_clipboard = .{ .data_fd = data_fd, .ready_fd = ready_fd, .kind = kind } };
     }
 
     var i: usize = 0;
@@ -133,8 +182,36 @@ pub fn parse(args: []const []const u8, base: Options, diag: *Diag) Error!Action 
             if (o.delay_s > 600) return fail(diag, v, "delay is capped at 600 seconds", error.InvalidValue);
         } else if (eq(a, "--cursor")) {
             o.cursor = true;
+            o.cursor_set = true;
         } else if (eq(a, "--no-cursor")) {
             o.cursor = false;
+            o.cursor_set = true;
+        } else if (eq(a, "--record")) {
+            o.record = true;
+        } else if (eq(a, "--record-stop")) {
+            return .{ .record_ctl = .stop };
+        } else if (eq(a, "--record-pause")) {
+            return .{ .record_ctl = .pause };
+        } else if (eq(a, "--record-status")) {
+            return .{ .record_ctl = .status };
+        } else if (eq(a, "--record-bench")) {
+            bench = true;
+        } else if (eq(a, "--seconds")) {
+            const v = try value(args, &i, diag);
+            o.bench_seconds = std.fmt.parseInt(u32, v, 10) catch return fail(diag, v, "seconds must be a whole number", error.InvalidValue);
+            if (o.bench_seconds == 0 or o.bench_seconds > 600) return fail(diag, v, "seconds must be between 1 and 600", error.InvalidValue);
+        } else if (eq(a, "--no-damage")) {
+            o.bench_damage = false;
+        } else if (eq(a, "--fps")) {
+            const v = try value(args, &i, diag);
+            const f = std.fmt.parseInt(u32, v, 10) catch return fail(diag, v, "fps must be a whole number", error.InvalidValue);
+            if (f < 1 or f > 60) return fail(diag, v, "fps must be between 1 and 60", error.InvalidValue);
+            o.fps = f;
+        } else if (eq(a, "--audio")) {
+            const v = try value(args, &i, diag);
+            o.audio = Audio.parse(v) orelse return fail(diag, v, "audio must be none, system, mic, both or a list like system,mic", error.InvalidValue);
+        } else if (eq(a, "--encoder")) {
+            encoder_arg = try value(args, &i, diag);
         } else if (eq(a, "--copy-only")) {
             copy_only = true;
         } else if (eq(a, "--no-copy")) {
@@ -146,8 +223,7 @@ pub fn parse(args: []const []const u8, base: Options, diag: *Diag) Error!Action 
         } else if (eq(a, "--ocr")) {
             o.ocr = true;
         } else if (eq(a, "--format")) {
-            const v = try value(args, &i, diag);
-            o.format = Format.fromName(v) orelse return fail(diag, v, "format must be png, jpg or webp", error.InvalidValue);
+            format_arg = try value(args, &i, diag);
         } else if (eq(a, "--all")) {
             o.all_outputs = true;
         } else if (eq(a, "--adjust")) {
@@ -159,6 +235,46 @@ pub fn parse(args: []const []const u8, base: Options, diag: *Diag) Error!Action 
         }
     }
 
+    if (bench) o.record = true;
+    if (format_arg) |v| {
+        if (o.record) {
+            o.rec_format = RecFormat.fromName(v) orelse return fail(diag, v, "recording format must be mp4, webm or gif", error.InvalidValue);
+        } else {
+            o.format = Format.fromName(v) orelse return fail(diag, v, "format must be png, jpg or webp", error.InvalidValue);
+        }
+    }
+    if (encoder_arg) |v| {
+        if (bench and eq(v, "none")) {
+            o.bench_no_encode = true;
+        } else if (!eq(v, "auto")) {
+            o.encoder = Encoder.fromName(v) orelse return fail(diag, v, "encoder must be auto, nvenc, vaapi or x264", error.InvalidValue);
+        }
+    }
+    if (!o.record) {
+        if (o.fps != null) return fail(diag, "--fps", "only applies to --record", error.ConflictingFlags);
+        if (o.audio != null) return fail(diag, "--audio", "only applies to --record", error.ConflictingFlags);
+        if (encoder_arg != null) return fail(diag, "--encoder", "only applies to --record", error.ConflictingFlags);
+    }
+    if (o.record) {
+        if (mode_set and (o.mode == .window or o.mode == .freeform))
+            return fail(diag, if (o.mode == .window) "--window" else "--freeform", "can't be recorded yet (region and fullscreen only; see RECORDING.md)", error.ConflictingFlags);
+        if (!mode_set) o.mode = .region; // a config default of window/freeform doesn't apply
+        if (o.edit_path != null) return fail(diag, "--edit", "conflicts with --record", error.ConflictingFlags);
+        if (o.ocr) return fail(diag, "--ocr", "conflicts with --record", error.ConflictingFlags);
+        if (copy_only) return fail(diag, "--copy-only", "conflicts with --record (recordings are files)", error.ConflictingFlags);
+        if (o.all_outputs) return fail(diag, "--all", "recordings cover one monitor", error.ConflictingFlags);
+        if (o.output_path) |p| {
+            if (eq(p, "-")) return fail(diag, "-o", "a recording can't go to stdout", error.InvalidValue);
+            if (format_arg == null) {
+                o.rec_format = RecFormat.fromPath(p) orelse return fail(diag, p, "recording path must end in .mp4, .webm or .gif (or pass --format)", error.InvalidValue);
+            }
+        }
+        if (no_copy) o.copy = false;
+        o.no_copy = no_copy;
+        o.editor = false;
+        if (bench) return .{ .record_bench = o };
+        return .{ .run = o };
+    }
     if (o.edit_path != null and mode_set) return fail(diag, "--edit", "--edit cannot be combined with a capture mode", error.ConflictingFlags);
     if (copy_only and no_copy) return fail(diag, "--copy-only", "conflicts with --no-copy", error.ConflictingFlags);
     if (copy_only and o.output_path != null) return fail(diag, "--copy-only", "conflicts with --output", error.ConflictingFlags);
